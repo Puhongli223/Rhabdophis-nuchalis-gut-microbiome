@@ -1,0 +1,110 @@
+# Rhabdophis nuchalis | Upstream metagenomic workflow
+echo "Run sections separately." >&2
+return 0 2>/dev/null || exit 0
+
+# 1. Samples and paths
+S1=(ZLA01 ZLB04 ZLB06 ZLD01 ZLD02 ZLE04)
+S2=(ZLA05 ZLA06 ZLB08 ZLD03 ZLD05 ZLE05 ZLE06)
+S3=(ZLA12 ZLB13 ZLB14 ZLD12 ZLD14 ZLE10)
+samples=("${S1[@]}" "${S2[@]}" "${S3[@]}")
+
+: "${PROJECT:?}" "${WORK:?}"
+reads="$PROJECT/03_remove_host"
+mkdir -p "$WORK"/{assembly,binning,refinement,abundance,breadth,genes,dbcan,quant}
+
+# 2. Assembly and binning
+for id in "${samples[@]}"; do
+    r1="$reads/$id/${id}_1.fastq"
+    r2="$reads/$id/${id}_2.fastq"
+    megahit -1 "$r1" -2 "$r2" -t 8 -m 0.95 --min-contig-len 300 \
+        --k-min 51 --k-max 127 --k-step 20 \
+        --out-dir "$WORK/assembly/$id" --out-prefix "$id"
+    bins="$WORK/binning/$id"
+    metawrap binning -a "$WORK/assembly/$id/$id.contigs.fa" -o "$bins" \
+        --metabat2 --maxbin2 --concoct -t 96 "$r1" "$r2"
+    metawrap bin_refinement -o "$WORK/refinement/$id" -t 96 \
+        -A "$bins/metabat2_bins" -B "$bins/maxbin2_bins" \
+        -C "$bins/concoct_bins" -c 50 -x 10
+done
+
+# 3. MAG dereplication
+: "${CANDIDATES:?}"
+dRep dereplicate "$WORK/drep" -g "$CANDIDATES"/*.fa -p 32 \
+    -comp 50 -con 10 -pa 0.90 -sa 0.99 \
+    --S_algorithm ANImf -nc 0.30 -cm larger
+mags="$WORK/drep/dereplicated_genomes"
+
+# 4. Taxonomy, phylogeny and abundance
+gtdbtk classify_wf --genome_dir "$mags" --extension fa --cpus 32 \
+    --prefix my_project --out_dir "$WORK/taxonomy"
+
+gtdbtk classify_wf --genome_dir "$mags" --extension fa --cpus 20 \
+    --force --skip_ani_screen --min_perc_aa 10 --out_dir "$WORK/align_all"
+gtdbtk infer --msa_file "$WORK/align_all/align/gtdbtk.bac120.user_msa.fasta.gz" \
+    --out_dir "$WORK/tree" --cpus 24 --prefix new_bin
+
+for id in "${samples[@]}"; do
+    r1="$reads/$id/${id}_1.fastq"
+    r2="$reads/$id/${id}_2.fastq"
+    coverm genome --coupled "$r1" "$r2" --genome-fasta-files "$mags"/*.fa \
+        --methods count rpkm relative_abundance --threads 8 \
+        --min-read-percent-identity 95 --min-read-aligned-percent 75 \
+        --min-covered-fraction 0 --output-file "$WORK/abundance/$id.tsv"
+
+    # Coverage breadth
+    coverm genome --coupled "$r1" "$r2" --genome-fasta-files "$mags"/*.fa \
+        --mapper minimap2-sr --methods count rpkm relative_abundance covered_fraction mean length covered_bases \
+        --min-read-percent-identity 95 --min-read-aligned-percent 75 \
+        --min-covered-fraction 0 --contig-end-exclusion 75 --threads 16 \
+        --output-file "$WORK/breadth/$id.tsv"
+done
+
+# 5. MAG annotation
+metawrap annotate_bins -o "$WORK/annotation" -t 8 -b "$mags"
+for faa in "$WORK/annotation/bin_translated_genes"/*.faa; do
+    mag=$(basename "$faa" .faa)
+    awk -v p="$mag" '/^>/{sub(/^>/,">"p"_")} {print}' "$faa"
+done > "$WORK/MAG_proteins.faa"
+
+# 6. MetaCyc pathway processing
+: "${HUMANN_TABLES:?}"
+humann_join_tables -i "$HUMANN_TABLES" --file_name pathabundance \
+    -o "$WORK/pathabundance.tsv"
+humann_split_stratified_table -i "$WORK/pathabundance.tsv" -o "$WORK/split"
+: "${UNSTRATIFIED:?}"
+awk -F '\t' 'NR==1 || ($1!="UNMAPPED" && $1!="UNINTEGRATED")' \
+    "$UNSTRATIFIED" > "$WORK/pathways.tsv"
+humann_renorm_table -i "$WORK/pathways.tsv" -u cpm -o "$WORK/pathways_cpm.tsv"
+
+# 7. CAZyme annotation and quantification
+cazy_sample() {
+    local id=$1 route=$2
+    local contigs="$WORK/assembly/$id/$id.contigs.fa"
+    local g="$WORK/genes/$id" protein
+    local r1="$reads/$id/${id}_1.fastq" r2="$reads/$id/${id}_2.fastq"
+    mkdir -p "$g" "$WORK/dbcan/$id" "$WORK/quant/$id"
+    case "$route" in
+        contig_first)
+            cd-hit-est -i "$contigs" -o "$g/contigs.nr.fa" \
+                -c 0.95 -aS 0.9 -g 1 -sc 1 -sf 1 -T 8 -M 8000 || return
+            protein="$g/proteins.faa"
+            prodigal -i "$g/contigs.nr.fa" -a "$protein" -d "$g/cds.fna" -p meta || return
+            ;;
+        protein_first)
+            prodigal -i "$contigs" -a "$g/proteins.faa" -d "$g/cds.fna" -p meta || return
+            protein="$g/proteins.nr.faa"
+            cd-hit -i "$g/proteins.faa" -o "$protein" \
+                -c 0.95 -aS 0.9 -g 1 -sc 1 -sf 1 -T 8 -M 8000 || return
+            ;;
+        *) echo "Choose contig_first or protein_first for $id." >&2; return 2 ;;
+    esac
+
+    run_dbcan --db_dir "${DBCAN_DB:?Set DBCAN_DB}" \
+        --hmm_cov 0.35 --hmm_eval 1e-15 --hmm_cpu 20 \
+        --dia_eval 1e-102 --dia_cpu 8 --out_dir "$WORK/dbcan/$id" \
+        --out_pre "$id" "$protein" protein || return
+
+    salmon index -t "$g/cds.fna" -i "$WORK/quant/$id/index" -p 16 || return
+    salmon quant --meta -p 16 --index "$WORK/quant/$id/index" \
+        -l A -1 "$r1" -2 "$r2" -o "$WORK/quant/$id/abundance"
+}
